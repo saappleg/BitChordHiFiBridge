@@ -5,6 +5,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+val computedVersionCode = if (runNumber > 0) 100 + runNumber else 1
+
 android {
     namespace = "com.bitchord.hifibridge"
     compileSdk = 35
@@ -13,8 +16,8 @@ android {
         applicationId = "com.bitchord.hifibridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = computedVersionCode
+        versionName = "1.0.$computedVersionCode"
     }
 
     buildTypes {
