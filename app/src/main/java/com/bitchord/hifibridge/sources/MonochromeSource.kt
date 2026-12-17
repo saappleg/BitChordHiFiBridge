@@ -1,5 +1,6 @@
 package com.bitchord.hifibridge.sources
 
+import android.util.Log
 import com.bitchord.hifibridge.config.AppConfig
 import com.bitchord.hifibridge.matcher.TrackMatcher
 import com.bitchord.hifibridge.model.*
@@ -9,6 +10,7 @@ import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.URLEncoder
 
 class MonochromeSource(
     private val configProvider: () -> AppConfig,
@@ -34,12 +36,18 @@ class MonochromeSource(
                 val tracks = runCatching {
                     val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
                     http.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) return@use null
-                        val root = ProtocolJson.parseToJsonElement(resp.body?.string().orEmpty())
+                        val rawBody = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            Log.w(TAG, "Search failed HTTP ${resp.code} at ${url.encodedPath}: ${rawBody.take(200)}")
+                            return@use null
+                        }
+                        val root = ProtocolJson.parseToJsonElement(rawBody)
                         extractItems(root)?.mapNotNull { el ->
                             (el as? JsonObject)?.let(::mapTrack)
                         }.orEmpty()
                     }
+                }.onFailure { err ->
+                    Log.w(TAG, "Search error at ${url.encodedPath}: ${err.message}")
                 }.getOrNull()
 
                 if (!tracks.isNullOrEmpty()) {
@@ -59,6 +67,9 @@ class MonochromeSource(
     }
 
     override suspend fun stream(rawId: String, opts: StreamOptions): AddonStream? = withContext(Dispatchers.IO) {
+        val cfg = configProvider()
+        val sessionToken = cfg.monochromeSessionToken.trim()
+        val encodedId = encodeUriComponent(rawId)
         val tier = TrackMatcher.normalizeQualityTier(opts.quality)
         val qualityWaterfall = when (tier) {
             "max", "hires" -> listOf("HI_RES_LOSSLESS", "LOSSLESS", "HIGH")
@@ -66,10 +77,37 @@ class MonochromeSource(
             else -> listOf("HIGH", "LOSSLESS")
         }
 
-        for (base in configProvider().monochromeEndpoints) {
+        if (sessionToken.isNotBlank()) {
+            for (qParam in qualityWaterfall) {
+                val conductorUrl = "$CONDUCTOR_PLAY_BASE/$encodedId".toHttpUrlOrNull()?.newBuilder()
+                    ?.addQueryParameter("q", qParam)
+                    ?.addQueryParameter("s", sessionToken)
+                    ?.build()
+                if (conductorUrl != null) {
+                    val req = Request.Builder()
+                        .url(conductorUrl)
+                        .header("Accept", "application/json")
+                        .header("Origin", MONOCHROME_ORIGIN)
+                        .get()
+                        .build()
+                    fetchStreamCandidate(
+                        request = req,
+                        qParam = qParam,
+                        logLabel = "$CONDUCTOR_PLAY_BASE/$encodedId?q=$qParam"
+                    )?.let { return@withContext it }
+                }
+            }
+        } else {
+            Log.w(TAG, "monochromeSessionToken is blank; skipping conductor.monochrome.st/v2/play")
+        }
+
+        for (base in cfg.monochromeEndpoints) {
             val cleanBase = base.trimEnd('/')
             for (qParam in qualityWaterfall) {
                 val trackUrls = listOfNotNull(
+                    "$cleanBase/track/$encodedId".toHttpUrlOrNull()?.newBuilder()
+                        ?.addQueryParameter("quality", qParam)
+                        ?.build(),
                     "$cleanBase/track".toHttpUrlOrNull()?.newBuilder()
                         ?.addQueryParameter("id", rawId)
                         ?.addQueryParameter("quality", qParam)
@@ -81,50 +119,93 @@ class MonochromeSource(
                 )
 
                 for (url in trackUrls) {
-                    val resolved = runCatching {
-                        val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
-                        http.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) return@use null
-                            val root = ProtocolJson.parseToJsonElement(resp.body?.string().orEmpty())
-                            val obj = (root as? JsonObject) ?: (root as? JsonArray)?.firstOrNull()?.jsonObject ?: return@use null
-                            val dataObj = obj["data"] as? JsonObject ?: obj
-
-                            val directUrl = dataObj["OriginalTrackUrl"]?.jsonPrimitive?.contentOrNull
-                                ?: dataObj["url"]?.jsonPrimitive?.contentOrNull
-                                ?: dataObj["streamUrl"]?.jsonPrimitive?.contentOrNull
-                                ?: obj["OriginalTrackUrl"]?.jsonPrimitive?.contentOrNull
-                                ?: obj["url"]?.jsonPrimitive?.contentOrNull
-                                ?: obj["streamUrl"]?.jsonPrimitive?.contentOrNull
-                                ?: return@use null
-
-                            val bd = dataObj["bitDepth"]?.jsonPrimitive?.intOrNull
-                                ?: if (qParam == "HI_RES_LOSSLESS") 24 else 16
-                            val sr = dataObj["sampleRate"]?.jsonPrimitive?.intOrNull
-                                ?: if (qParam == "HI_RES_LOSSLESS") 96000 else 44100
-                            val isFlac = qParam != "HIGH"
-
-                            AddonStream(
-                                url = directUrl,
-                                format = if (isFlac) "flac" else "aac",
-                                quality = if (isFlac) "${bd}-bit / ${sr / 1000} kHz" else "320 kbps AAC",
-                                streamQuality = qParam,
-                                codec = if (isFlac) "flac" else "aac",
-                                container = if (isFlac) "flac" else "m4a",
-                                sampleRate = sr,
-                                bitDepth = if (isFlac) bd else null,
-                                provider = name,
-                                audioQuality = qParam,
-                                expiresAt = System.currentTimeMillis() + 14 * 60 * 1000L
-                            )
-                        }
-                    }.getOrNull()
-
-                    if (resolved != null) return@withContext resolved
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("Accept", "application/json")
+                        .get()
+                        .build()
+                    fetchStreamCandidate(
+                        request = req,
+                        qParam = qParam,
+                        logLabel = url.toString()
+                    )?.let { return@withContext it }
                 }
             }
         }
         null
     }
+
+    private fun fetchStreamCandidate(request: Request, qParam: String, logLabel: String): AddonStream? {
+        return runCatching {
+            http.newCall(request).execute().use { resp ->
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                if (!resp.isSuccessful) {
+                    val errBody = resp.body?.string().orEmpty().take(200)
+                    Log.w(TAG, "Stream failed HTTP ${resp.code} at $logLabel: $errBody")
+                    return@use null
+                }
+
+                if (contentType.startsWith("audio/") || contentType.startsWith("application/octet-stream")) {
+                    val finalUrl = resp.request.url.toString()
+                    return@use buildAddonStream(directUrl = finalUrl, qParam = qParam, dataObj = null)
+                }
+
+                val rawBody = resp.body?.string().orEmpty()
+                val root = ProtocolJson.parseToJsonElement(rawBody)
+                val obj = (root as? JsonObject)
+                    ?: (root as? JsonArray)?.firstOrNull()?.let { it as? JsonObject }
+                    ?: run {
+                        Log.w(TAG, "Unexpected JSON root at $logLabel")
+                        return@use null
+                    }
+                val dataObj = (obj["data"] as? JsonObject) ?: obj
+                val directUrl = extractStreamUrl(obj, dataObj)
+                if (directUrl == null) {
+                    Log.w(TAG, "No stream URL field in 200 response at $logLabel: ${rawBody.take(200)}")
+                    return@use null
+                }
+
+                buildAddonStream(directUrl = directUrl, qParam = qParam, dataObj = dataObj)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Stream error at $logLabel: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun extractStreamUrl(obj: JsonObject, dataObj: JsonObject): String? {
+        for (key in STREAM_URL_KEYS) {
+            dataObj[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        for (key in STREAM_URL_KEYS) {
+            obj[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return null
+    }
+
+    private fun buildAddonStream(directUrl: String, qParam: String, dataObj: JsonObject?): AddonStream {
+        val bd = (dataObj?.get("bitDepth") ?: dataObj?.get("bit_depth"))?.jsonPrimitive?.intOrNull
+            ?: if (qParam == "HI_RES_LOSSLESS") 24 else 16
+        val sr = (dataObj?.get("sampleRate") ?: dataObj?.get("sample_rate"))?.jsonPrimitive?.intOrNull
+            ?: if (qParam == "HI_RES_LOSSLESS") 96000 else 44100
+        val isFlac = qParam != "HIGH"
+
+        return AddonStream(
+            url = directUrl,
+            format = if (isFlac) "flac" else "aac",
+            quality = if (isFlac) "${bd}-bit / ${sr / 1000} kHz" else "320 kbps AAC",
+            streamQuality = qParam,
+            codec = if (isFlac) "flac" else "aac",
+            container = if (isFlac) "flac" else "m4a",
+            sampleRate = sr,
+            bitDepth = if (isFlac) bd else null,
+            provider = name,
+            audioQuality = qParam,
+            expiresAt = System.currentTimeMillis() + 14 * 60 * 1000L
+        )
+    }
+
+    private fun encodeUriComponent(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     private fun extractItems(root: JsonElement): JsonArray? {
         if (root is JsonArray) return root
@@ -163,7 +244,8 @@ class MonochromeSource(
             title = title,
             artist = artist,
             album = albumObj?.get("title")?.jsonPrimitive?.contentOrNull
-                ?: obj["albumTitle"]?.jsonPrimitive?.contentOrNull,
+                ?: obj["albumTitle"]?.jsonPrimitive?.contentOrNull
+                ?: obj["releaseTitle"]?.jsonPrimitive?.contentOrNull,
             duration = durationSeconds,
             artworkURL = obj["artwork"]?.jsonPrimitive?.contentOrNull
                 ?: obj["cover"]?.jsonPrimitive?.contentOrNull
@@ -182,5 +264,12 @@ class MonochromeSource(
             bitDepth = if (isHiRes) 24 else 16,
             sampleRate = if (isHiRes) 96000 else 44100
         )
+    }
+
+    companion object {
+        private const val TAG = "MonochromeSource"
+        private const val CONDUCTOR_PLAY_BASE = "https://conductor.monochrome.st/v2/play"
+        private const val MONOCHROME_ORIGIN = "https://monochrome.st"
+        private val STREAM_URL_KEYS = listOf("OriginalTrackUrl", "url", "streamUrl", "stream_url")
     }
 }

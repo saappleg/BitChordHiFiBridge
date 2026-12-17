@@ -3,6 +3,7 @@ package com.bitchord.hifibridge.runtime
 import android.content.Context
 import android.content.Intent
 import android.graphics.*
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.bitchord.hifibridge.config.AppConfig
 import com.bitchord.hifibridge.config.SecureConfigStore
@@ -27,6 +28,7 @@ import java.util.concurrent.TimeUnit
 
 object BridgeRuntime {
 
+    private const val TAG = "BridgeRuntime"
     private var store: SecureConfigStore? = null
     private var server: LocalAddonServer? = null
     private var iconPngCache: ByteArray? = null
@@ -58,7 +60,9 @@ object BridgeRuntime {
         if (store != null) return
         val s = SecureConfigStore(context)
         store = s
-        _config.value = s.load()
+        val loaded = s.load()
+        _config.value = loaded
+        logCredentialState("init", loaded)
         qobuzSource = QobuzSource({ _config.value }, httpClient)
         monochromeSource = MonochromeSource({ _config.value }, httpClient)
     }
@@ -68,9 +72,33 @@ object BridgeRuntime {
         val old = _config.value
         _config.value = newConfig
         store?.save(newConfig)
+        logCredentialState("updateConfig", newConfig)
         if ((old.port != newConfig.port || old.bindHost != newConfig.bindHost) && _running.value) {
             stopServerLocked()
             startServerLocked()
+        }
+    }
+
+    private fun logCredentialState(event: String, cfg: AppConfig) {
+        Log.i(
+            TAG,
+            "$event: enabledSources=${cfg.enabledSources}, " +
+                "qobuzAppIdPresent=${cfg.qobuzAppId.isNotBlank()}, " +
+                "qobuzTokenLen=${cfg.qobuzUserToken.length}, " +
+                "qobuzSecretLen=${cfg.qobuzSecret.length}, " +
+                "monochromeEndpoints=${cfg.monochromeEndpoints}, " +
+                "monochromeSessionLen=${cfg.monochromeSessionToken.length}"
+        )
+        if (cfg.enabledSources.contains("qobuz") &&
+            (cfg.qobuzAppId.isBlank() || cfg.qobuzUserToken.isBlank() || cfg.qobuzSecret.isBlank())
+        ) {
+            Log.w(
+                TAG,
+                "$event: Qobuz is enabled but credentials are incomplete " +
+                    "(appIdBlank=${cfg.qobuzAppId.isBlank()}, " +
+                    "tokenBlank=${cfg.qobuzUserToken.isBlank()}, " +
+                    "secretBlank=${cfg.qobuzSecret.isBlank()})"
+            )
         }
     }
 

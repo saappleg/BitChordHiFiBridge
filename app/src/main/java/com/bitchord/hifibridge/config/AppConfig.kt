@@ -16,10 +16,11 @@ data class AppConfig(
     val qobuzAppId: String = "",
     val qobuzUserToken: String = "",
     val qobuzSecret: String = "",
-    // Monochrome / Hi-Fi API failover endpoints
+    // Monochrome / Hi-Fi API failover endpoints & session token
     val monochromeEndpoints: List<String> = listOf(
-        "https://api.monochrome.st"
-    )
+        "https://apiv2.monochrome.st/default"
+    ),
+    val monochromeSessionToken: String = ""
 ) {
     fun displayHost(): String = if (bindHost == "0.0.0.0") "127.0.0.1" else bindHost
 

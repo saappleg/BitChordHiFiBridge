@@ -146,20 +146,43 @@ class QobuzSource(
 
             var chosenAppId = candidateAppIds.first()
             var verifiedSecret: String? = null
+            var verifiedEmail: String? = null
+            var sawAuthSuccess = false
+            var lastAuthFailureCode: Int? = null
+
             for (candId in candidateAppIds) {
-                val secret = findWorkingSecret(candId, token, bundle.secrets)
-                if (secret != null) {
+                val (userCode, profileEmail) = verifyUserSession(candId, token)
+                if (userCode in 200..299) {
+                    sawAuthSuccess = true
+                    if (!profileEmail.isNullOrBlank() && verifiedEmail.isNullOrBlank()) {
+                        verifiedEmail = profileEmail
+                    }
                     chosenAppId = candId
-                    verifiedSecret = secret
+                    verifiedSecret = findWorkingSecret(candId, token, bundle.secrets)
                     break
+                } else if (userCode == 401 || userCode == 403) {
+                    lastAuthFailureCode = userCode
+                    Log.w(TAG, "completeWebLogin: appId=$candId rejected token on /user/get (HTTP $userCode)")
+                } else {
+                    val secret = findWorkingSecret(candId, token, bundle.secrets)
+                    if (secret != null) {
+                        sawAuthSuccess = true
+                        chosenAppId = candId
+                        verifiedSecret = secret
+                        break
+                    }
                 }
+            }
+
+            if (!sawAuthSuccess && lastAuthFailureCode != null) {
+                error("Qobuz rejected captured session token (HTTP $lastAuthFailureCode). Please sign in again.")
             }
 
             QobuzLoginResult(
                 appId = chosenAppId,
                 appSecret = verifiedSecret ?: bundle.secrets.first(),
                 userAuthToken = token,
-                email = email.trim()
+                email = email.trim().ifBlank { verifiedEmail.orEmpty() }
             )
         }
     }
@@ -230,12 +253,42 @@ class QobuzSource(
         }
     }
 
+    private fun verifyUserSession(appId: String, token: String): Pair<Int, String?> {
+        val url = "$API_BASE/user/get".toHttpUrl().newBuilder()
+            .addQueryParameter("app_id", appId)
+            .addQueryParameter("user_auth_token", token)
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", DESKTOP_UA)
+            .header("X-App-Id", appId)
+            .header("X-User-Auth-Token", token)
+            .get()
+            .build()
+        return runCatching {
+            probeHttp.newCall(req).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@use resp.code to null
+                }
+                val email = runCatching {
+                    ProtocolJson.parseToJsonElement(rawBody).jsonObject["email"]?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                resp.code to email
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Qobuz /user/get probe error for appId=$appId: ${err.message}")
+        }.getOrDefault(-1 to null)
+    }
+
     private fun findWorkingSecret(appId: String, token: String, secrets: List<String>): String? {
+        var lastCode: Int? = null
         for (secret in secrets) {
             val ts = System.currentTimeMillis() / 1000L
             val sig = md5("trackgetFileUrlformat_id5intentstreamtrack_id${TEST_TRACK_ID}${ts}${secret}")
             val url = "$API_BASE/track/getFileUrl".toHttpUrl().newBuilder()
                 .addQueryParameter("app_id", appId)
+                .addQueryParameter("user_auth_token", token)
                 .addQueryParameter("track_id", TEST_TRACK_ID)
                 .addQueryParameter("format_id", "5")
                 .addQueryParameter("intent", "stream")
@@ -252,11 +305,15 @@ class QobuzSource(
                 .build()
 
             val ok = runCatching {
-                probeHttp.newCall(req).execute().use { resp -> resp.isSuccessful }
+                probeHttp.newCall(req).execute().use { resp ->
+                    lastCode = resp.code
+                    resp.isSuccessful
+                }
             }.getOrDefault(false)
 
             if (ok) return secret
         }
+        Log.w(TAG, "No working Qobuz app secret found for appId=$appId (tested=${secrets.size}, lastHttp=$lastCode)")
         return null
     }
 
@@ -321,7 +378,14 @@ class QobuzSource(
 
     override suspend fun stream(rawId: String, opts: StreamOptions): AddonStream? = withContext(Dispatchers.IO) {
         val cfg = configProvider()
-        if (!isConfigured() || cfg.qobuzSecret.isBlank()) return@withContext null
+        if (!isConfigured() || cfg.qobuzSecret.isBlank()) {
+            Log.w(
+                TAG,
+                "Qobuz stream skipped for $rawId: missing credentials " +
+                    "(appIdBlank=${cfg.qobuzAppId.isBlank()}, tokenBlank=${cfg.qobuzUserToken.isBlank()}, secretBlank=${cfg.qobuzSecret.isBlank()})"
+            )
+            return@withContext null
+        }
 
         val tier = TrackMatcher.normalizeQualityTier(opts.quality)
         val formatOrder = WATERFALLS[tier] ?: WATERFALLS.getValue("max")
@@ -426,15 +490,26 @@ class QobuzSource(
 
     private fun qobuzGet(path: String, params: Map<String, String>): JsonObject? {
         val cfg = configProvider()
+        val appId = cfg.qobuzAppId.trim()
+        val userToken = cfg.qobuzUserToken.trim()
+        if (appId.isBlank() || userToken.isBlank()) {
+            Log.w(
+                TAG,
+                "Qobuz $path aborted: missing credentials (appIdBlank=${appId.isBlank()}, tokenBlank=${userToken.isBlank()})"
+            )
+            return null
+        }
+
         val urlBuilder = "$API_BASE$path".toHttpUrl().newBuilder()
-            .addQueryParameter("app_id", cfg.qobuzAppId)
+            .addQueryParameter("app_id", appId)
+            .addQueryParameter("user_auth_token", userToken)
         params.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
 
         val req = Request.Builder()
             .url(urlBuilder.build())
             .header("User-Agent", DESKTOP_UA)
-            .header("X-App-Id", cfg.qobuzAppId)
-            .header("X-User-Auth-Token", cfg.qobuzUserToken)
+            .header("X-App-Id", appId)
+            .header("X-User-Auth-Token", userToken)
             .get()
             .build()
 
@@ -445,7 +520,11 @@ class QobuzSource(
                     val msg = runCatching {
                         ProtocolJson.parseToJsonElement(rawBody).jsonObject["message"]?.jsonPrimitive?.contentOrNull
                     }.getOrNull()
-                    Log.w(TAG, "Qobuz $path failed: HTTP ${resp.code}${msg?.let { " ($it)" }.orEmpty()}")
+                    Log.w(
+                        TAG,
+                        "Qobuz $path failed: HTTP ${resp.code}${msg?.let { " ($it)" }.orEmpty()} " +
+                            "[appId=$appId, tokenLen=${userToken.length}]"
+                    )
                     return@use null
                 }
                 ProtocolJson.parseToJsonElement(rawBody).jsonObject
