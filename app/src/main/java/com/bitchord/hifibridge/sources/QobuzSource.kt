@@ -1,5 +1,6 @@
 package com.bitchord.hifibridge.sources
 
+import android.util.Base64
 import com.bitchord.hifibridge.config.AppConfig
 import com.bitchord.hifibridge.matcher.TrackMatcher
 import com.bitchord.hifibridge.model.*
@@ -10,6 +11,19 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.security.MessageDigest
+import java.util.Locale
+
+data class QobuzBundleCredentials(
+    val appId: String,
+    val secrets: List<String>
+)
+
+data class QobuzLoginResult(
+    val appId: String,
+    val appSecret: String,
+    val userAuthToken: String,
+    val email: String
+)
 
 class QobuzSource(
     private val configProvider: () -> AppConfig,
@@ -22,6 +36,126 @@ class QobuzSource(
     override fun isConfigured(): Boolean {
         val cfg = configProvider()
         return cfg.qobuzAppId.isNotBlank() && cfg.qobuzUserToken.isNotBlank()
+    }
+
+    /**
+     * Fetches the active Qobuz web player bundle.js and extracts the paired app_id
+     * and candidate app_secret values.
+     */
+    suspend fun fetchBundleCredentials(): Result<QobuzBundleCredentials> = withContext(Dispatchers.IO) {
+        runCatching {
+            val loginHtml = httpGetText(WEB_LOGIN_URL)
+                ?: error("Could not reach play.qobuz.com")
+
+            val bundlePath = BUNDLE_PATH_REGEX.find(loginHtml)?.groupValues?.getOrNull(1)
+                ?: BUNDLE_PATH_FALLBACK_REGEX.find(loginHtml)?.groupValues?.getOrNull(1)
+                ?: error("Could not locate Qobuz web player bundle")
+
+            val bundleJs = httpGetText("https://play.qobuz.com$bundlePath")
+                ?: error("Could not download Qobuz web player bundle")
+
+            val appId = APP_ID_REGEX.find(bundleJs)?.groupValues?.getOrNull(1)
+                ?: error("Could not extract Qobuz app_id from bundle")
+
+            val seeds = LinkedHashMap<String, String>()
+            for (match in SEED_REGEX.findAll(bundleJs)) {
+                val seed = match.groupValues[1]
+                val tz = match.groupValues[2].replaceFirstChar {
+                    if (it.isLowerCase()) it.titlecase(Locale.US) else it.toString()
+                }
+                seeds[tz] = seed
+            }
+
+            val secrets = mutableListOf<String>()
+            if (seeds.isNotEmpty()) {
+                val tzPattern = seeds.keys.joinToString("|") { Regex.escape(it) }
+                val infoExtrasRegex = Regex(
+                    """name:"\w+/($tzPattern)",info:"([\w=]+)",extras:"([\w=]+)""""
+                )
+                for (match in infoExtrasRegex.findAll(bundleJs)) {
+                    val tz = match.groupValues[1]
+                    val info = match.groupValues[2]
+                    val extras = match.groupValues[3]
+                    val seed = seeds[tz] ?: continue
+                    val combined = seed + info + extras
+                    if (combined.length > 44) {
+                        val trimmed = combined.dropLast(44)
+                        runCatching {
+                            String(Base64.decode(trimmed, Base64.DEFAULT), Charsets.UTF_8).trim()
+                        }.getOrNull()?.takeIf { it.isNotBlank() }?.let { secrets.add(it) }
+                    }
+                }
+            }
+
+            if (secrets.isEmpty()) {
+                error("Could not extract Qobuz app secrets from bundle")
+            }
+
+            QobuzBundleCredentials(appId = appId, secrets = secrets.distinct())
+        }
+    }
+
+    /**
+     * Completes an in-app browser login: pairs the captured user_auth_token with
+     * an auto-extracted app_id and verifies which candidate app_secret signs streams cleanly.
+     */
+    suspend fun completeWebLogin(
+        userAuthToken: String,
+        email: String = "",
+        observedAppId: String? = null
+    ): Result<QobuzLoginResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val token = userAuthToken.trim()
+            if (token.isBlank()) error("Empty Qobuz session token")
+
+            val bundle = fetchBundleCredentials().getOrThrow()
+            val appId = observedAppId?.takeIf { it.isNotBlank() } ?: bundle.appId
+            val verifiedSecret = findWorkingSecret(appId, token, bundle.secrets)
+                ?: bundle.secrets.first()
+
+            QobuzLoginResult(
+                appId = appId,
+                appSecret = verifiedSecret,
+                userAuthToken = token,
+                email = email.trim()
+            )
+        }
+    }
+
+    /**
+     * Direct email/password login that auto-fetches app_id and app_secret if not supplied.
+     */
+    suspend fun autoLogin(
+        email: String,
+        passwordPlain: String,
+        overrideAppId: String = "",
+        overrideSecret: String = ""
+    ): Result<QobuzLoginResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val bundle = if (overrideAppId.isBlank() || overrideSecret.isBlank()) {
+                fetchBundleCredentials().getOrThrow()
+            } else {
+                null
+            }
+            val appId = overrideAppId.trim().ifBlank { bundle!!.appId }
+            val token = login(email, passwordPlain, appId).getOrThrow()
+
+            val candidateSecrets = buildList {
+                if (overrideSecret.isNotBlank()) add(overrideSecret.trim())
+                if (bundle != null) addAll(bundle.secrets)
+            }.distinct()
+
+            val workingSecret = findWorkingSecret(appId, token, candidateSecrets)
+                ?: candidateSecrets.firstOrNull()
+                ?: error("No Qobuz app secret available")
+
+            QobuzLoginResult(
+                appId = appId,
+                appSecret = workingSecret,
+                userAuthToken = token,
+                email = email.trim()
+            )
+        }
     }
 
     suspend fun login(email: String, passwordPlain: String, appId: String): Result<String> = withContext(Dispatchers.IO) {
@@ -42,6 +176,45 @@ class QobuzSource(
                     ?: error("No user_auth_token returned by Qobuz")
             }
         }
+    }
+
+    private fun findWorkingSecret(appId: String, token: String, secrets: List<String>): String? {
+        for (secret in secrets) {
+            val ts = System.currentTimeMillis() / 1000L
+            val sig = md5("trackgetFileUrlformat_id5intentstreamtrack_id${TEST_TRACK_ID}${ts}${secret}")
+            val url = "$API_BASE/track/getFileUrl".toHttpUrl().newBuilder()
+                .addQueryParameter("app_id", appId)
+                .addQueryParameter("track_id", TEST_TRACK_ID)
+                .addQueryParameter("format_id", "5")
+                .addQueryParameter("intent", "stream")
+                .addQueryParameter("request_ts", ts.toString())
+                .addQueryParameter("request_sig", sig)
+                .build()
+
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .header("X-App-Id", appId)
+                .header("X-User-Auth-Token", token)
+                .get()
+                .build()
+
+            val ok = runCatching {
+                http.newCall(req).execute().use { resp -> resp.isSuccessful }
+            }.getOrDefault(false)
+
+            if (ok) return secret
+        }
+        return null
+    }
+
+    private fun httpGetText(url: String): String? {
+        val req = Request.Builder().url(url).header("User-Agent", UA).get().build()
+        return runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body?.string()
+            }
+        }.getOrNull()
     }
 
     override suspend fun search(query: String, limit: Int): AddonSearchResponse = withContext(Dispatchers.IO) {
@@ -331,7 +504,15 @@ class QobuzSource(
 
     companion object {
         private const val API_BASE = "https://www.qobuz.com/api.json/0.2"
-        private const val UA = "Mozilla/5.0"
+        private const val WEB_LOGIN_URL = "https://play.qobuz.com/login"
+        private const val TEST_TRACK_ID = "5966783"
+        private const val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+
+        private val BUNDLE_PATH_REGEX = Regex("""<script src="(/resources/\d+\.\d+\.\d+-[a-z0-9]+/bundle\.js)"></script>""")
+        private val BUNDLE_PATH_FALLBACK_REGEX = Regex("""(/resources/[^"']+bundle\.js)""")
+        private val APP_ID_REGEX = Regex("""production:\{api:\{appId:"(\d{9})",appSecret:"\w+"""")
+        private val SEED_REGEX = Regex("""[a-z]\.initialSeed\("([\w=]+)",window\.utimezone\.([a-z]+)\)""")
+
         private val WATERFALLS = mapOf(
             "max" to listOf(27, 7, 6, 5),
             "hires" to listOf(27, 7, 6, 5),
