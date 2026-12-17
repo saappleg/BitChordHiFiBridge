@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -27,8 +30,28 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug --stacktrace
 
+      - name: Prepare APK for Release
+        run: cp app/build/outputs/apk/debug/app-debug.apk BitChordHiFiBridge-preview.apk
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: BitChordHiFiBridge-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: BitChordHiFiBridge-preview.apk
+
+      - name: Update preview tag
+        run: |
+          git tag -f preview
+          git push -f origin preview
+
+      - name: Publish Preview Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: preview
+          name: "Preview Build (Latest)"
+          prerelease: true
+          make_latest: false
+          body: |
+            Automated preview build from commit `${{ github.sha }}` (Run #${{ github.run_number }}).
+            Download **BitChordHiFiBridge-preview.apk** below and install directly on Android.
+          files: BitChordHiFiBridge-preview.apk
