@@ -1,6 +1,7 @@
 package com.bitchord.hifibridge.sources
 
 import android.util.Base64
+import android.util.Log
 import com.bitchord.hifibridge.config.AppConfig
 import com.bitchord.hifibridge.matcher.TrackMatcher
 import com.bitchord.hifibridge.model.*
@@ -138,13 +139,25 @@ class QobuzSource(
             if (token.isBlank()) error("Empty Qobuz session token")
 
             val bundle = fetchBundleCredentials().getOrThrow()
-            val appId = observedAppId?.takeIf { it.isNotBlank() } ?: bundle.appId
-            val verifiedSecret = findWorkingSecret(appId, token, bundle.secrets)
-                ?: bundle.secrets.first()
+            val candidateAppIds = listOfNotNull(
+                observedAppId?.trim()?.takeIf { it.isNotBlank() },
+                bundle.appId.trim().takeIf { it.isNotBlank() }
+            ).distinct()
+
+            var chosenAppId = candidateAppIds.first()
+            var verifiedSecret: String? = null
+            for (candId in candidateAppIds) {
+                val secret = findWorkingSecret(candId, token, bundle.secrets)
+                if (secret != null) {
+                    chosenAppId = candId
+                    verifiedSecret = secret
+                    break
+                }
+            }
 
             QobuzLoginResult(
-                appId = appId,
-                appSecret = verifiedSecret,
+                appId = chosenAppId,
+                appSecret = verifiedSecret ?: bundle.secrets.first(),
                 userAuthToken = token,
                 email = email.trim()
             )
@@ -265,17 +278,27 @@ class QobuzSource(
     override suspend fun search(query: String, limit: Int): AddonSearchResponse = withContext(Dispatchers.IO) {
         if (!isConfigured() || query.isBlank()) return@withContext AddonSearchResponse()
         val lim = limit.coerceIn(1, 50)
+
         val root = qobuzGet("/catalog/search", mapOf("query" to query, "limit" to lim.toString()))
+            ?: qobuzGet("/catalog/search", mapOf("q" to query, "limit" to lim.toString()))
+            ?: qobuzGet("/track/search", mapOf("query" to query, "limit" to lim.toString()))
+            ?: qobuzGet("/track/search", mapOf("q" to query, "limit" to lim.toString()))
             ?: return@withContext AddonSearchResponse()
 
-        val tracks = root["tracks"]?.jsonObject?.get("items")?.jsonArray
-            ?.mapNotNull { mapTrack(it.jsonObject) }.orEmpty()
-        val albums = root["albums"]?.jsonObject?.get("items")?.jsonArray
-            ?.mapNotNull { mapAlbum(it.jsonObject) }.orEmpty()
-        val artists = root["artists"]?.jsonObject?.get("items")?.jsonArray
-            ?.mapNotNull { mapArtist(it.jsonObject) }.orEmpty()
-        val playlists = root["playlists"]?.jsonObject?.get("items")?.jsonArray
-            ?.mapNotNull { mapPlaylist(it.jsonObject) }.orEmpty()
+        val tracksContainer = root["tracks"]
+        val tracksArray = when (tracksContainer) {
+            is JsonObject -> tracksContainer["items"] as? JsonArray
+            is JsonArray -> tracksContainer
+            else -> null
+        }
+        val tracks = tracksArray?.mapNotNull { (it as? JsonObject)?.let(::mapTrack) }.orEmpty()
+
+        val albums = (root["albums"] as? JsonObject)?.get("items")?.jsonArrayOrNull()
+            ?.mapNotNull { (it as? JsonObject)?.let(::mapAlbum) }.orEmpty()
+        val artists = (root["artists"] as? JsonObject)?.get("items")?.jsonArrayOrNull()
+            ?.mapNotNull { (it as? JsonObject)?.let(::mapArtist) }.orEmpty()
+        val playlists = (root["playlists"] as? JsonObject)?.get("items")?.jsonArrayOrNull()
+            ?.mapNotNull { (it as? JsonObject)?.let(::mapPlaylist) }.orEmpty()
 
         AddonSearchResponse(tracks, albums, artists, playlists)
     }
@@ -285,10 +308,13 @@ class QobuzSource(
         if (!isConfigured()) return@withContext null
 
         val root = qobuzGet("/track/search", mapOf("query" to norm, "limit" to "25"))
+            ?: qobuzGet("/track/search", mapOf("q" to norm, "limit" to "25"))
             ?: return@withContext null
-        val items = root["tracks"]?.jsonObject?.get("items")?.jsonArray ?: return@withContext null
+        val items = (root["tracks"] as? JsonObject)?.get("items")?.jsonArrayOrNull()
+            ?: (root["tracks"] as? JsonArray)
+            ?: return@withContext null
 
-        items.mapNotNull { mapTrack(it.jsonObject) }
+        items.mapNotNull { (it as? JsonObject)?.let(::mapTrack) }
             .filter { TrackMatcher.normalizeIsrc(it.isrc) == norm }
             .maxByOrNull { TrackMatcher.qualityRank(it) }
     }
@@ -362,8 +388,8 @@ class QobuzSource(
     override suspend fun album(rawId: String): JsonElement? = withContext(Dispatchers.IO) {
         val cleanId = rawId.removePrefix("al:")
         val obj = qobuzGet("/album/get", mapOf("album_id" to cleanId)) ?: return@withContext null
-        val tracks = obj["tracks"]?.jsonObject?.get("items")?.jsonArray
-            ?.mapNotNull { mapTrack(it.jsonObject) }.orEmpty()
+        val tracks = (obj["tracks"] as? JsonObject)?.get("items")?.jsonArrayOrNull()
+            ?.mapNotNull { (it as? JsonObject)?.let(::mapTrack) }.orEmpty()
         buildJsonObject {
             put("id", "qobuz:al:$cleanId")
             put("title", obj["title"]?.jsonPrimitive?.contentOrNull ?: "Untitled Album")
@@ -376,8 +402,8 @@ class QobuzSource(
     override suspend fun artist(rawId: String): JsonElement? = withContext(Dispatchers.IO) {
         val cleanId = rawId.removePrefix("ar:")
         val obj = qobuzGet("/artist/get", mapOf("artist_id" to cleanId, "extra" to "albums")) ?: return@withContext null
-        val albums = obj["albums"]?.jsonObject?.get("items")?.jsonArray
-            ?.mapNotNull { mapAlbum(it.jsonObject) }.orEmpty()
+        val albums = (obj["albums"] as? JsonObject)?.get("items")?.jsonArrayOrNull()
+            ?.mapNotNull { (it as? JsonObject)?.let(::mapAlbum) }.orEmpty()
         buildJsonObject {
             put("id", "qobuz:ar:$cleanId")
             put("name", obj["name"]?.jsonPrimitive?.contentOrNull ?: "Unknown Artist")
@@ -389,8 +415,8 @@ class QobuzSource(
     override suspend fun playlist(rawId: String): JsonElement? = withContext(Dispatchers.IO) {
         val cleanId = rawId.removePrefix("pl:")
         val obj = qobuzGet("/playlist/get", mapOf("playlist_id" to cleanId, "extra" to "tracks")) ?: return@withContext null
-        val tracks = obj["tracks"]?.jsonObject?.get("items")?.jsonArray
-            ?.mapNotNull { mapTrack(it.jsonObject) }.orEmpty()
+        val tracks = (obj["tracks"] as? JsonObject)?.get("items")?.jsonArrayOrNull()
+            ?.mapNotNull { (it as? JsonObject)?.let(::mapTrack) }.orEmpty()
         buildJsonObject {
             put("id", "qobuz:pl:$cleanId")
             put("title", obj["name"]?.jsonPrimitive?.contentOrNull ?: "Untitled Playlist")
@@ -414,11 +440,22 @@ class QobuzSource(
 
         return runCatching {
             http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                ProtocolJson.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val msg = runCatching {
+                        ProtocolJson.parseToJsonElement(rawBody).jsonObject["message"]?.jsonPrimitive?.contentOrNull
+                    }.getOrNull()
+                    Log.w(TAG, "Qobuz $path failed: HTTP ${resp.code}${msg?.let { " ($it)" }.orEmpty()}")
+                    return@use null
+                }
+                ProtocolJson.parseToJsonElement(rawBody).jsonObject
             }
+        }.onFailure { err ->
+            Log.w(TAG, "Qobuz $path error: ${err.message}")
         }.getOrNull()
     }
+
+    private fun JsonElement?.jsonArrayOrNull(): JsonArray? = this as? JsonArray
 
     private fun inspectFlacHeader(url: String): Pair<Int?, Int?> {
         return runCatching {
@@ -548,6 +585,7 @@ class QobuzSource(
             .joinToString("") { "%02x".format(it) }
 
     companion object {
+        private const val TAG = "QobuzSource"
         private const val API_BASE = "https://www.qobuz.com/api.json/0.2"
         private const val WEB_LOGIN_URL = "https://play.qobuz.com/login"
         private const val TEST_TRACK_ID = "5966783"
