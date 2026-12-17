@@ -587,11 +587,30 @@ private fun QobuzWebLoginDialog(
         }
     }
 
-    fun inspectLocalStorage(view: WebView?) {
+    fun forceDesktopViewportAndInspect(view: WebView?) {
         if (view == null || delivered.get()) return
-        view.evaluateJavascript(
-            "(function(){try{return localStorage.getItem('localuser');}catch(e){return null;}})();"
-        ) { raw ->
+        val js = """
+            (function() {
+                try {
+                    var meta = document.querySelector('meta[name="viewport"]');
+                    if (!meta) {
+                        meta = document.createElement('meta');
+                        meta.name = 'viewport';
+                        document.head.appendChild(meta);
+                    }
+                    meta.setAttribute('content', 'width=1280, initial-scale=0.35, maximum-scale=2.0, user-scalable=yes');
+                    document.documentElement.style.minWidth = '1280px';
+                    document.body.style.minWidth = '1280px';
+                } catch (e) {}
+                try {
+                    return localStorage.getItem('localuser');
+                } catch (e) {
+                    return null;
+                }
+            })();
+        """.trimIndent()
+
+        view.evaluateJavascript(js) { raw ->
             if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
             runCatching {
                 val decoded = ProtocolJson.parseToJsonElement(raw).jsonPrimitive.contentOrNull
@@ -609,11 +628,10 @@ private fun QobuzWebLoginDialog(
         }
     }
 
-    // Poll localStorage every 1.5s because Qobuz is a React SPA that doesn't always fire onPageFinished after login
     LaunchedEffect(webViewRef) {
         while (!delivered.get()) {
             delay(1500)
-            inspectLocalStorage(webViewRef)
+            forceDesktopViewportAndInspect(webViewRef)
         }
     }
 
@@ -649,7 +667,7 @@ private fun QobuzWebLoginDialog(
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onClick = { inspectLocalStorage(webViewRef) }) { Text("Check") }
+                        TextButton(onClick = { forceDesktopViewportAndInspect(webViewRef) }) { Text("Check") }
                         TextButton(onClick = onDismiss) { Text("Cancel") }
                     }
                 }
@@ -705,7 +723,7 @@ private fun QobuzWebLoginDialog(
                                 domStorageEnabled = true
                                 databaseEnabled = true
                                 useWideViewPort = true
-                                loadWithOverviewMode = true
+                                loadWithOverviewMode = false
                                 setSupportZoom(true)
                                 builtInZoomControls = true
                                 displayZoomControls = false
@@ -739,7 +757,7 @@ private fun QobuzWebLoginDialog(
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
                                     if (!url.isNullOrBlank()) currentUrl = url
-                                    inspectLocalStorage(view)
+                                    forceDesktopViewportAndInspect(view)
                                 }
 
                                 override fun onReceivedError(
