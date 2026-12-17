@@ -10,9 +10,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -39,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -47,6 +52,8 @@ import androidx.core.content.ContextCompat
 import com.bitchord.hifibridge.model.ProtocolJson
 import com.bitchord.hifibridge.model.SelfTestStep
 import com.bitchord.hifibridge.runtime.BridgeRuntime
+import com.bitchord.hifibridge.sources.QobuzSource
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -346,7 +353,6 @@ private fun SourcesTab() {
     ) {
         Text("Sources", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
 
-        // Qobuz Card
         OutlinedCard(
             modifier = Modifier.fillMaxWidth(),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
@@ -368,7 +374,6 @@ private fun SourcesTab() {
                 }
                 Text("Status: $qobuzStatus", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
 
-                // Primary 1-tap browser login
                 Button(
                     enabled = !qobuzBusy,
                     onClick = { showWebLogin = true },
@@ -407,7 +412,7 @@ private fun SourcesTab() {
                         enabled = !qobuzBusy && qobuzEmail.isNotBlank() && qobuzPassword.isNotBlank(),
                         onClick = {
                             qobuzBusy = true
-                            qobuzStatus = "Fetching Qobuz keys & signing in..."
+                            qobuzStatus = "Fetching Qobuz keys & signing in (may take ~15s)..."
                             scope.launch {
                                 val res = BridgeRuntime.qobuzSource.autoLogin(
                                     email = qobuzEmail,
@@ -519,7 +524,6 @@ private fun SourcesTab() {
             }
         }
 
-        // Monochrome Card
         OutlinedCard(
             modifier = Modifier.fillMaxWidth(),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
@@ -572,6 +576,10 @@ private fun QobuzWebLoginDialog(
 ) {
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val delivered = remember { AtomicBoolean(false) }
+    var progress by remember { mutableIntStateOf(0) }
+    var pageError by remember { mutableStateOf<String?>(null) }
+    var currentUrl by remember { mutableStateOf("https://play.qobuz.com/login") }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     fun deliverOnce(token: String, email: String = "", appId: String? = null) {
         if (token.isNotBlank() && delivered.compareAndSet(false, true)) {
@@ -579,35 +587,137 @@ private fun QobuzWebLoginDialog(
         }
     }
 
+    fun inspectLocalStorage(view: WebView?) {
+        if (view == null || delivered.get()) return
+        view.evaluateJavascript(
+            "(function(){try{return localStorage.getItem('localuser');}catch(e){return null;}})();"
+        ) { raw ->
+            if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
+            runCatching {
+                val decoded = ProtocolJson.parseToJsonElement(raw).jsonPrimitive.contentOrNull
+                    ?: return@runCatching
+                val obj = ProtocolJson.parseToJsonElement(decoded).jsonObject
+                val token = obj["token"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["user_auth_token"]?.jsonPrimitive?.contentOrNull
+                val email = obj["email"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["user"]?.jsonObject?.get("email")?.jsonPrimitive?.contentOrNull
+                    ?: ""
+                if (!token.isNullOrBlank()) {
+                    deliverOnce(token = token, email = email)
+                }
+            }
+        }
+    }
+
+    // Poll localStorage every 1.5s because Qobuz is a React SPA that doesn't always fire onPageFinished after login
+    LaunchedEffect(webViewRef) {
+        while (!delivered.get()) {
+            delay(1500)
+            inspectLocalStorage(webViewRef)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.stopLoading()
+            webViewRef?.destroy()
+            webViewRef = null
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = true)
     ) {
         Surface(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Sign in to Qobuz", style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Sign in to Qobuz", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = currentUrl,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { inspectLocalStorage(webViewRef) }) { Text("Check") }
+                        TextButton(onClick = onDismiss) { Text("Cancel") }
+                    }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                if (progress in 1..99) {
+                    LinearProgressIndicator(
+                        progress = { progress / 100f },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+
+                pageError?.let { err ->
+                    Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Load error: $err",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = {
+                                pageError = null
+                                webViewRef?.reload()
+                            }) {
+                                Text("Retry")
+                            }
+                        }
+                    }
+                }
 
                 AndroidView(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
                     factory = { ctx ->
                         WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            setBackgroundColor(android.graphics.Color.WHITE)
                             CookieManager.getInstance().setAcceptCookie(true)
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.databaseEnabled = true
-                            settings.userAgentString =
-                                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                databaseEnabled = true
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
+                                setSupportZoom(true)
+                                builtInZoomControls = true
+                                displayZoomControls = false
+                                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                userAgentString = QobuzSource.DESKTOP_UA
+                            }
+
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                    progress = newProgress
+                                }
+                            }
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldInterceptRequest(
@@ -628,26 +738,23 @@ private fun QobuzWebLoginDialog(
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
-                                    view?.evaluateJavascript(
-                                        "(function(){return localStorage.getItem('localuser');})();"
-                                    ) { raw ->
-                                        if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
-                                        runCatching {
-                                            val decoded = ProtocolJson.parseToJsonElement(raw).jsonPrimitive.contentOrNull
-                                                ?: return@runCatching
-                                            val obj = ProtocolJson.parseToJsonElement(decoded).jsonObject
-                                            val token = obj["token"]?.jsonPrimitive?.contentOrNull
-                                                ?: obj["user_auth_token"]?.jsonPrimitive?.contentOrNull
-                                            val email = obj["email"]?.jsonPrimitive?.contentOrNull
-                                                ?: obj["user"]?.jsonObject?.get("email")?.jsonPrimitive?.contentOrNull
-                                                ?: ""
-                                            if (!token.isNullOrBlank()) {
-                                                deliverOnce(token = token, email = email)
-                                            }
-                                        }
+                                    if (!url.isNullOrBlank()) currentUrl = url
+                                    inspectLocalStorage(view)
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    super.onReceivedError(view, request, error)
+                                    if (request?.isForMainFrame == true) {
+                                        pageError = error?.description?.toString() ?: "Unknown network error"
                                     }
                                 }
                             }
+
+                            webViewRef = this
                             loadUrl("https://play.qobuz.com/login")
                         }
                     }
