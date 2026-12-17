@@ -22,9 +22,9 @@ object ManifestBuilder {
             else -> "Hi-Fi Bridge · QOBUZ + MONOCHROME"
         }
         val id = if (scoped != null) {
-            "com.bitchord.hifibridge.$scoped.$m"
+            "dev.musiclinker.$scoped.$m"
         } else {
-            "com.bitchord.hifibridge.unified.$m"
+            "dev.musiclinker.unified.$m"
         }
         val description = when (scoped) {
             "qobuz" -> "Qobuz Hi-Res FLAC (24-bit/192 kHz) hosted on-device. Mode: $m."
@@ -47,6 +47,19 @@ object ManifestBuilder {
             }
         }
 
+        val atmosSetting = buildJsonObject {
+            put("key", "atmos_codec")
+            put("type", "select")
+            put("label", "Dolby Atmos")
+            put("default", "off")
+            putJsonArray("options") {
+                addJsonObject {
+                    put("value", "off")
+                    put("label", "Off (stereo)")
+                }
+            }
+        }
+
         return buildJsonObject {
             put("id", id)
             put("name", name)
@@ -60,7 +73,10 @@ object ManifestBuilder {
                 listOf("track", "album", "artist", "playlist").forEach { add(it) }
             }
             put("contentType", "music")
-            putJsonArray("settings") { add(qualitySetting) }
+            putJsonArray("settings") {
+                add(qualitySetting)
+                add(atmosSetting)
+            }
             put("checkValidLossless", config.checkValidLossless)
             put("allowDownloads", config.allowDownloads)
         }
