@@ -143,6 +143,7 @@ class QobuzSource(
                 observedAppId?.trim()?.takeIf { it.isNotBlank() },
                 bundle.appId.trim().takeIf { it.isNotBlank() }
             ).distinct()
+            Log.i(TAG, "completeWebLogin: candidateAppIds=$candidateAppIds tokenLen=${token.length}")
 
             var chosenAppId = candidateAppIds.first()
             var verifiedSecret: String? = null
@@ -162,7 +163,7 @@ class QobuzSource(
                     break
                 } else if (userCode == 401 || userCode == 403) {
                     lastAuthFailureCode = userCode
-                    Log.w(TAG, "completeWebLogin: appId=$candId rejected token on /user/get (HTTP $userCode)")
+                    Log.w(TAG, "completeWebLogin: appId=$candId rejected token on /user/get (HTTP $userCode, tokenLen=${token.length})")
                 } else {
                     val secret = findWorkingSecret(candId, token, bundle.secrets)
                     if (secret != null) {
@@ -175,7 +176,7 @@ class QobuzSource(
             }
 
             if (!sawAuthSuccess && lastAuthFailureCode != null) {
-                error("Qobuz rejected captured session token (HTTP $lastAuthFailureCode). Please sign in again.")
+                error("Qobuz rejected captured session token (HTTP $lastAuthFailureCode, tokenLen=${token.length}). Please sign in again.")
             }
 
             QobuzLoginResult(

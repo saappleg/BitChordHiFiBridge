@@ -54,6 +54,7 @@ import androidx.core.content.ContextCompat
 import com.bitchord.hifibridge.model.ProtocolJson
 import com.bitchord.hifibridge.model.SelfTestStep
 import com.bitchord.hifibridge.runtime.BridgeRuntime
+import com.bitchord.hifibridge.sources.QobuzLoginResult
 import com.bitchord.hifibridge.sources.QobuzSource
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -317,40 +318,24 @@ private fun SourcesTab() {
 
     if (showWebLogin) {
         QobuzWebLoginDialog(
+            initialEmail = qobuzEmail,
             onDismiss = { showWebLogin = false },
-            onCaptured = { token, email, observedAppId ->
+            onVerified = { login ->
                 showWebLogin = false
-                qobuzBusy = true
-                qobuzStatus = "Extracting Qobuz keys & verifying stream signing..."
-                scope.launch {
-                    val res = BridgeRuntime.qobuzSource.completeWebLogin(
-                        userAuthToken = token,
-                        email = email.ifBlank { qobuzEmail },
-                        observedAppId = observedAppId
+                qobuzAppId = login.appId
+                qobuzSecret = login.appSecret
+                qobuzToken = login.userAuthToken
+                if (login.email.isNotBlank()) qobuzEmail = login.email
+                BridgeRuntime.updateConfig(
+                    BridgeRuntime.config.value.copy(
+                        qobuzAppId = login.appId,
+                        qobuzSecret = login.appSecret,
+                        qobuzUserToken = login.userAuthToken,
+                        qobuzEmail = login.email
                     )
-                    res.fold(
-                        onSuccess = { login ->
-                            qobuzAppId = login.appId
-                            qobuzSecret = login.appSecret
-                            qobuzToken = login.userAuthToken
-                            if (login.email.isNotBlank()) qobuzEmail = login.email
-                            BridgeRuntime.updateConfig(
-                                BridgeRuntime.config.value.copy(
-                                    qobuzAppId = login.appId,
-                                    qobuzSecret = login.appSecret,
-                                    qobuzUserToken = login.userAuthToken,
-                                    qobuzEmail = login.email
-                                )
-                            )
-                            qobuzStatus = "Linked (${login.email.ifBlank { "verified" }})"
-                            Toast.makeText(context, "Qobuz linked!", Toast.LENGTH_SHORT).show()
-                        },
-                        onFailure = { err ->
-                            qobuzStatus = "Error: ${err.message}"
-                        }
-                    )
-                    qobuzBusy = false
-                }
+                )
+                qobuzStatus = "Linked (${login.email.ifBlank { "verified" }})"
+                Toast.makeText(context, "Qobuz linked!", Toast.LENGTH_SHORT).show()
             }
         )
     }
@@ -528,21 +513,67 @@ private fun SourcesTab() {
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedButton(
+                        enabled = !qobuzBusy,
                         onClick = {
-                            BridgeRuntime.updateConfig(
-                                BridgeRuntime.config.value.copy(
-                                    qobuzAppId = qobuzAppId.trim(),
-                                    qobuzSecret = qobuzSecret.trim(),
-                                    qobuzUserToken = qobuzToken.trim(),
-                                    qobuzEmail = qobuzEmail.trim()
-                                )
-                            )
-                            qobuzStatus = if (qobuzToken.isNotBlank() && qobuzAppId.isNotBlank()) {
-                                "Linked (manual)"
+                            val rawTokenInput = qobuzToken.trim()
+                            val parsedLocalUser = if (rawTokenInput.startsWith("{")) {
+                                parseQobuzStorageResult(rawTokenInput, qobuzAppId.trim().ifBlank { null })
+                            } else null
+                            val cleanToken = parsedLocalUser?.token ?: rawTokenInput
+                            val cleanEmail = qobuzEmail.trim().ifBlank { parsedLocalUser?.email.orEmpty() }
+                            val cleanAppId = qobuzAppId.trim().ifBlank { parsedLocalUser?.appId.orEmpty() }
+                            val cleanSecret = qobuzSecret.trim()
+
+                            if (cleanToken.isNotBlank() && (cleanAppId.isBlank() || cleanSecret.isBlank())) {
+                                qobuzBusy = true
+                                qobuzStatus = "Verifying token & extracting Qobuz keys..."
+                                scope.launch {
+                                    BridgeRuntime.qobuzSource.completeWebLogin(
+                                        userAuthToken = cleanToken,
+                                        email = cleanEmail,
+                                        observedAppId = cleanAppId.ifBlank { null }
+                                    ).fold(
+                                        onSuccess = { login ->
+                                            qobuzAppId = login.appId
+                                            qobuzSecret = login.appSecret
+                                            qobuzToken = login.userAuthToken
+                                            if (login.email.isNotBlank()) qobuzEmail = login.email
+                                            BridgeRuntime.updateConfig(
+                                                BridgeRuntime.config.value.copy(
+                                                    qobuzAppId = login.appId,
+                                                    qobuzSecret = login.appSecret,
+                                                    qobuzUserToken = login.userAuthToken,
+                                                    qobuzEmail = login.email
+                                                )
+                                            )
+                                            qobuzStatus = "Linked (${login.email.ifBlank { "verified" }})"
+                                            Toast.makeText(context, "Qobuz linked!", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onFailure = { err ->
+                                            qobuzStatus = "Error: ${err.message}"
+                                        }
+                                    )
+                                    qobuzBusy = false
+                                }
                             } else {
-                                "Not linked"
+                                qobuzToken = cleanToken
+                                qobuzAppId = cleanAppId
+                                qobuzEmail = cleanEmail
+                                BridgeRuntime.updateConfig(
+                                    BridgeRuntime.config.value.copy(
+                                        qobuzAppId = cleanAppId,
+                                        qobuzSecret = cleanSecret,
+                                        qobuzUserToken = cleanToken,
+                                        qobuzEmail = cleanEmail
+                                    )
+                                )
+                                qobuzStatus = if (cleanToken.isNotBlank() && cleanAppId.isNotBlank()) {
+                                    "Linked (manual)"
+                                } else {
+                                    "Not linked"
+                                }
+                                Toast.makeText(context, "Manual credentials saved", Toast.LENGTH_SHORT).show()
                             }
-                            Toast.makeText(context, "Manual credentials saved", Toast.LENGTH_SHORT).show()
                         }
                     ) {
                         Text("Save Manual Credentials")
@@ -820,7 +851,9 @@ private fun WebLoginDialogScaffold(
     subtitle: String,
     progress: Int,
     pageError: String?,
+    statusBanner: String? = null,
     onCheck: () -> Unit,
+    onReset: (() -> Unit)? = null,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
     webViewFactory: (Context) -> WebView
@@ -849,6 +882,9 @@ private fun WebLoginDialogScaffold(
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (onReset != null) {
+                            TextButton(onClick = onReset) { Text("Reset") }
+                        }
                         TextButton(onClick = onCheck) { Text("Check") }
                         TextButton(onClick = onDismiss) { Text("Cancel") }
                     }
@@ -861,6 +897,17 @@ private fun WebLoginDialogScaffold(
                     )
                 } else {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+
+                statusBanner?.let { banner ->
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = banner,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
                 }
 
                 pageError?.let { err ->
@@ -895,23 +942,84 @@ private fun WebLoginDialogScaffold(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun QobuzWebLoginDialog(
+    initialEmail: String,
     onDismiss: () -> Unit,
-    onCaptured: (token: String, email: String, observedAppId: String?) -> Unit
+    onVerified: (QobuzLoginResult) -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val delivered = remember { AtomicBoolean(false) }
+    val verifying = remember { AtomicBoolean(false) }
+    val rejectedTokens = remember { Collections.synchronizedSet(mutableSetOf<String>()) }
     val observedAppIdRef = remember { AtomicReference<String?>(null) }
     var progress by remember { mutableIntStateOf(0) }
     var pageError by remember { mutableStateOf<String?>(null) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
     var currentUrl by remember { mutableStateOf("https://play.qobuz.com/login") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    fun deliverOnce(token: String, email: String = "", appId: String? = null) {
+    fun verifyAndDeliver(token: String, email: String = "", appId: String? = null) {
         val cleanToken = token.trim()
+        if (cleanToken.isBlank() || delivered.get() || rejectedTokens.contains(cleanToken)) return
+        if (!verifying.compareAndSet(false, true)) return
+
         val cleanAppId = appId?.trim()?.takeIf { it.isNotBlank() } ?: observedAppIdRef.get()
-        if (cleanToken.isNotBlank() && delivered.compareAndSet(false, true)) {
-            mainHandler.post { onCaptured(cleanToken, email.trim(), cleanAppId) }
+        val cleanEmail = email.trim().ifBlank { initialEmail.trim() }
+
+        mainHandler.post {
+            if (!delivered.get()) {
+                statusBanner = "Verifying Qobuz session..."
+            }
         }
+
+        scope.launch {
+            try {
+                val res = BridgeRuntime.qobuzSource.completeWebLogin(
+                    userAuthToken = cleanToken,
+                    email = cleanEmail,
+                    observedAppId = cleanAppId
+                )
+                res.fold(
+                    onSuccess = { login ->
+                        if (delivered.compareAndSet(false, true)) {
+                            mainHandler.post { onVerified(login) }
+                        }
+                    },
+                    onFailure = { err ->
+                        rejectedTokens.add(cleanToken)
+                        mainHandler.post {
+                            if (!delivered.get()) {
+                                val msg = err.message ?: "Verification failed"
+                                statusBanner = if (msg.contains("401") || msg.contains("403")) {
+                                    "Ignored expired/invalid token — please sign in on Qobuz below."
+                                } else {
+                                    "Verification failed: $msg"
+                                }
+                                webViewRef?.evaluateJavascript(
+                                    "try { localStorage.removeItem('localuser'); sessionStorage.removeItem('localuser'); } catch (e) {}",
+                                    null
+                                )
+                            }
+                        }
+                    }
+                )
+            } finally {
+                verifying.set(false)
+            }
+        }
+    }
+
+    fun resetWebSession() {
+        rejectedTokens.clear()
+        statusBanner = "Cleared browser Qobuz session — sign in fresh below."
+        CookieManager.getInstance().removeAllCookies {
+            CookieManager.getInstance().flush()
+        }
+        webViewRef?.evaluateJavascript(
+            "try { localStorage.clear(); sessionStorage.clear(); } catch (e) {}",
+            null
+        )
+        webViewRef?.loadUrl("https://play.qobuz.com/login")
     }
 
     fun forceDesktopViewportAndInspect(view: WebView?) {
@@ -962,7 +1070,7 @@ private fun QobuzWebLoginDialog(
             if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
             val parsed = parseQobuzStorageResult(raw, observedAppIdRef.get()) ?: return@evaluateJavascript
             parsed.appId?.let { observedAppIdRef.compareAndSet(null, it) }
-            deliverOnce(token = parsed.token, email = parsed.email, appId = parsed.appId)
+            verifyAndDeliver(token = parsed.token, email = parsed.email, appId = parsed.appId)
         }
     }
 
@@ -986,7 +1094,12 @@ private fun QobuzWebLoginDialog(
         subtitle = currentUrl,
         progress = progress,
         pageError = pageError,
-        onCheck = { forceDesktopViewportAndInspect(webViewRef) },
+        statusBanner = statusBanner,
+        onCheck = {
+            rejectedTokens.clear()
+            forceDesktopViewportAndInspect(webViewRef)
+        },
+        onReset = { resetWebSession() },
         onRetry = {
             pageError = null
             webViewRef?.reload()
@@ -1038,7 +1151,7 @@ private fun QobuzWebLoginDialog(
                         val token = headerIgnoreCase(headers, "X-User-Auth-Token")
                             ?: req.url?.getQueryParameter("user_auth_token")
                         if (!token.isNullOrBlank()) {
-                            deliverOnce(token = token, appId = appId)
+                            verifyAndDeliver(token = token, appId = appId)
                         }
                     }
                     return super.shouldInterceptRequest(view, request)
