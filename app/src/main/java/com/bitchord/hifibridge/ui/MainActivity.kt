@@ -1,12 +1,20 @@
 package com.bitchord.hifibridge.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -32,12 +40,20 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import com.bitchord.hifibridge.model.ProtocolJson
 import com.bitchord.hifibridge.model.SelfTestStep
 import com.bitchord.hifibridge.runtime.BridgeRuntime
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.atomic.AtomicBoolean
 
 private enum class BridgeTab(val label: String) {
     SERVER("Server"),
@@ -143,7 +159,6 @@ private fun ServerTab() {
     ) {
         Text("BitChord Hi-Fi Bridge", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
 
-        // Server Status Card
         OutlinedCard(
             modifier = Modifier.fillMaxWidth(),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
@@ -198,7 +213,6 @@ private fun ServerTab() {
             }
         }
 
-        // Mode Selector
         OutlinedCard(
             modifier = Modifier.fillMaxWidth(),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
@@ -217,7 +231,6 @@ private fun ServerTab() {
             }
         }
 
-        // Addon Manifest Cards
         ManifestCard(
             title = "Unified · QOBUZ + MONOCHROME",
             subtitle = "ISRC-matched across all active sources, ranked by highest audio fidelity",
@@ -267,12 +280,61 @@ private fun SourcesTab() {
     var qobuzToken by remember(config.qobuzUserToken) { mutableStateOf(config.qobuzUserToken) }
     var qobuzEmail by remember(config.qobuzEmail) { mutableStateOf(config.qobuzEmail) }
     var qobuzPassword by remember { mutableStateOf("") }
-    var qobuzStatus by remember(config.qobuzUserToken) {
-        mutableStateOf(if (config.qobuzUserToken.isNotBlank()) "Linked (${config.qobuzEmail.ifBlank { "token saved" }})" else "Not linked")
+    var qobuzBusy by remember { mutableStateOf(false) }
+    var showWebLogin by remember { mutableStateOf(false) }
+    var showManualFields by remember { mutableStateOf(false) }
+    var qobuzStatus by remember(config.qobuzUserToken, config.qobuzEmail) {
+        mutableStateOf(
+            if (config.qobuzUserToken.isNotBlank() && config.qobuzAppId.isNotBlank()) {
+                "Linked (${config.qobuzEmail.ifBlank { "session saved" }})"
+            } else {
+                "Not linked"
+            }
+        )
     }
 
     var monochromeUrls by remember(config.monochromeEndpoints) {
         mutableStateOf(config.monochromeEndpoints.joinToString("\n"))
+    }
+
+    if (showWebLogin) {
+        QobuzWebLoginDialog(
+            onDismiss = { showWebLogin = false },
+            onCaptured = { token, email, observedAppId ->
+                showWebLogin = false
+                qobuzBusy = true
+                qobuzStatus = "Extracting Qobuz keys & verifying stream signing..."
+                scope.launch {
+                    val res = BridgeRuntime.qobuzSource.completeWebLogin(
+                        userAuthToken = token,
+                        email = email.ifBlank { qobuzEmail },
+                        observedAppId = observedAppId
+                    )
+                    res.fold(
+                        onSuccess = { login ->
+                            qobuzAppId = login.appId
+                            qobuzSecret = login.appSecret
+                            qobuzToken = login.userAuthToken
+                            if (login.email.isNotBlank()) qobuzEmail = login.email
+                            BridgeRuntime.updateConfig(
+                                config.copy(
+                                    qobuzAppId = login.appId,
+                                    qobuzSecret = login.appSecret,
+                                    qobuzUserToken = login.userAuthToken,
+                                    qobuzEmail = login.email
+                                )
+                            )
+                            qobuzStatus = "Linked (${login.email.ifBlank { "verified" }})"
+                            Toast.makeText(context, "Qobuz linked!", Toast.LENGTH_SHORT).show()
+                        },
+                        onFailure = { err ->
+                            qobuzStatus = "Error: ${err.message}"
+                        }
+                    )
+                    qobuzBusy = false
+                }
+            }
+        )
     }
 
     Column(
@@ -289,7 +351,7 @@ private fun SourcesTab() {
             modifier = Modifier.fillMaxWidth(),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
         ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -306,21 +368,24 @@ private fun SourcesTab() {
                 }
                 Text("Status: $qobuzStatus", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
 
-                OutlinedTextField(
-                    value = qobuzAppId,
-                    onValueChange = { qobuzAppId = it },
-                    label = { Text("Qobuz App ID") },
-                    singleLine = true,
+                // Primary 1-tap browser login
+                Button(
+                    enabled = !qobuzBusy,
+                    onClick = { showWebLogin = true },
                     modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (qobuzBusy) "Linking Qobuz..." else "Sign in with Qobuz (Browser)")
+                }
+
+                Text(
+                    "Recommended — handles Qobuz captchas, 2FA, and automatically extracts your App ID and signing secret.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                OutlinedTextField(
-                    value = qobuzSecret,
-                    onValueChange = { qobuzSecret = it },
-                    label = { Text("Qobuz App Secret") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text("Or sign in with email & password", style = MaterialTheme.typography.labelLarge)
                 OutlinedTextField(
                     value = qobuzEmail,
                     onValueChange = { qobuzEmail = it },
@@ -331,15 +396,7 @@ private fun SourcesTab() {
                 OutlinedTextField(
                     value = qobuzPassword,
                     onValueChange = { qobuzPassword = it },
-                    label = { Text("Qobuz Password (for sign-in)") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = qobuzToken,
-                    onValueChange = { qobuzToken = it },
-                    label = { Text("Or paste User Auth Token directly") },
+                    label = { Text("Qobuz Password") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth()
@@ -347,52 +404,116 @@ private fun SourcesTab() {
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
+                        enabled = !qobuzBusy && qobuzEmail.isNotBlank() && qobuzPassword.isNotBlank(),
                         onClick = {
-                            if (qobuzPassword.isNotBlank() && qobuzEmail.isNotBlank()) {
-                                scope.launch {
-                                    qobuzStatus = "Signing in..."
-                                    val res = BridgeRuntime.qobuzSource.login(qobuzEmail, qobuzPassword, qobuzAppId)
-                                    res.fold(
-                                        onSuccess = { token ->
-                                            qobuzToken = token
-                                            qobuzPassword = ""
-                                            BridgeRuntime.updateConfig(
-                                                config.copy(
-                                                    qobuzAppId = qobuzAppId.trim(),
-                                                    qobuzSecret = qobuzSecret.trim(),
-                                                    qobuzEmail = qobuzEmail.trim(),
-                                                    qobuzUserToken = token
-                                                )
-                                            )
-                                            qobuzStatus = "Linked ($qobuzEmail)"
-                                        },
-                                        onFailure = { qobuzStatus = "Error: ${it.message}" }
-                                    )
-                                }
-                            } else {
-                                BridgeRuntime.updateConfig(
-                                    config.copy(
-                                        qobuzAppId = qobuzAppId.trim(),
-                                        qobuzSecret = qobuzSecret.trim(),
-                                        qobuzEmail = qobuzEmail.trim(),
-                                        qobuzUserToken = qobuzToken.trim()
-                                    )
+                            qobuzBusy = true
+                            qobuzStatus = "Fetching Qobuz keys & signing in..."
+                            scope.launch {
+                                val res = BridgeRuntime.qobuzSource.autoLogin(
+                                    email = qobuzEmail,
+                                    passwordPlain = qobuzPassword,
+                                    overrideAppId = qobuzAppId,
+                                    overrideSecret = qobuzSecret
                                 )
-                                Toast.makeText(context, "Qobuz credentials saved", Toast.LENGTH_SHORT).show()
+                                res.fold(
+                                    onSuccess = { login ->
+                                        qobuzAppId = login.appId
+                                        qobuzSecret = login.appSecret
+                                        qobuzToken = login.userAuthToken
+                                        qobuzPassword = ""
+                                        BridgeRuntime.updateConfig(
+                                            config.copy(
+                                                qobuzAppId = login.appId,
+                                                qobuzSecret = login.appSecret,
+                                                qobuzUserToken = login.userAuthToken,
+                                                qobuzEmail = login.email
+                                            )
+                                        )
+                                        qobuzStatus = "Linked (${login.email})"
+                                        Toast.makeText(context, "Qobuz linked!", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onFailure = { err ->
+                                        qobuzStatus = "Error: ${err.message}"
+                                    }
+                                )
+                                qobuzBusy = false
                             }
                         }
                     ) {
-                        Text(if (qobuzPassword.isNotBlank()) "Sign In & Save" else "Save Credentials")
+                        Text("Sign In")
                     }
                     OutlinedButton(
+                        enabled = !qobuzBusy,
                         onClick = {
                             qobuzToken = ""
                             qobuzPassword = ""
-                            BridgeRuntime.updateConfig(config.copy(qobuzUserToken = "", qobuzEmail = ""))
+                            qobuzAppId = ""
+                            qobuzSecret = ""
+                            BridgeRuntime.updateConfig(
+                                config.copy(
+                                    qobuzAppId = "",
+                                    qobuzSecret = "",
+                                    qobuzUserToken = "",
+                                    qobuzEmail = ""
+                                )
+                            )
                             qobuzStatus = "Not linked"
                         }
                     ) {
-                        Text("Clear")
+                        Text("Disconnect")
+                    }
+                }
+
+                TextButton(
+                    onClick = { showManualFields = !showManualFields },
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Text(if (showManualFields) "Hide manual credentials" else "Advanced: manual App ID / Secret / Token")
+                }
+
+                if (showManualFields) {
+                    OutlinedTextField(
+                        value = qobuzAppId,
+                        onValueChange = { qobuzAppId = it },
+                        label = { Text("Qobuz App ID") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = qobuzSecret,
+                        onValueChange = { qobuzSecret = it },
+                        label = { Text("Qobuz App Secret") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = qobuzToken,
+                        onValueChange = { qobuzToken = it },
+                        label = { Text("User Auth Token") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            BridgeRuntime.updateConfig(
+                                config.copy(
+                                    qobuzAppId = qobuzAppId.trim(),
+                                    qobuzSecret = qobuzSecret.trim(),
+                                    qobuzUserToken = qobuzToken.trim(),
+                                    qobuzEmail = qobuzEmail.trim()
+                                )
+                            )
+                            qobuzStatus = if (qobuzToken.isNotBlank() && qobuzAppId.isNotBlank()) {
+                                "Linked (manual)"
+                            } else {
+                                "Not linked"
+                            }
+                            Toast.makeText(context, "Manual credentials saved", Toast.LENGTH_SHORT).show()
+                        }
+                    ) {
+                        Text("Save Manual Credentials")
                     }
                 }
             }
@@ -438,6 +559,99 @@ private fun SourcesTab() {
                 ) {
                     Text("Save Endpoints")
                 }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun QobuzWebLoginDialog(
+    onDismiss: () -> Unit,
+    onCaptured: (token: String, email: String, observedAppId: String?) -> Unit
+) {
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val delivered = remember { AtomicBoolean(false) }
+
+    fun deliverOnce(token: String, email: String = "", appId: String? = null) {
+        if (token.isNotBlank() && delivered.compareAndSet(false, true)) {
+            mainHandler.post { onCaptured(token, email, appId) }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Sign in to Qobuz", style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            settings.userAgentString =
+                                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): WebResourceResponse? {
+                                    val req = request ?: return null
+                                    val headers = req.requestHeaders
+                                    val token = headers["X-User-Auth-Token"] ?: headers["x-user-auth-token"]
+                                    val appId = headers["X-App-Id"]
+                                        ?: headers["x-app-id"]
+                                        ?: req.url?.getQueryParameter("app_id")
+                                    if (!token.isNullOrBlank()) {
+                                        deliverOnce(token = token, appId = appId)
+                                    }
+                                    return super.shouldInterceptRequest(view, request)
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    super.onPageFinished(view, url)
+                                    view?.evaluateJavascript(
+                                        "(function(){return localStorage.getItem('localuser');})();"
+                                    ) { raw ->
+                                        if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
+                                        runCatching {
+                                            val decoded = ProtocolJson.parseToJsonElement(raw).jsonPrimitive.contentOrNull
+                                                ?: return@runCatching
+                                            val obj = ProtocolJson.parseToJsonElement(decoded).jsonObject
+                                            val token = obj["token"]?.jsonPrimitive?.contentOrNull
+                                                ?: obj["user_auth_token"]?.jsonPrimitive?.contentOrNull
+                                            val email = obj["email"]?.jsonPrimitive?.contentOrNull
+                                                ?: obj["user"]?.jsonObject?.get("email")?.jsonPrimitive?.contentOrNull
+                                                ?: ""
+                                            if (!token.isNullOrBlank()) {
+                                                deliverOnce(token = token, email = email)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            loadUrl("https://play.qobuz.com/login")
+                        }
+                    }
+                )
             }
         }
     }
