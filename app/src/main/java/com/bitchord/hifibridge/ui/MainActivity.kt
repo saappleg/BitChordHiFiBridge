@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -604,7 +605,7 @@ private fun SourcesTab() {
                 }
 
                 Text(
-                    "Opens monochrome.st — sign in and play any track (or open lyrics) to capture your session token (s=).",
+                    "Opens monochrome.st — sign in to capture your playback session automatically (or play any track to capture s=).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -623,29 +624,45 @@ private fun SourcesTab() {
                 }
 
                 if (showMonochromeManual) {
+                    Text(
+                        "Paste the raw s= token, a conductor.monochrome.st URL, or localStorage 'playback-session' JSON.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     OutlinedTextField(
                         value = monochromeSession,
                         onValueChange = { monochromeSession = it },
-                        label = { Text("Session Token (s=)") },
+                        label = { Text("Session Token (s=) or playback-session JSON") },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedButton(
-                        onClick = {
-                            val cleaned = normalizeMonochromeSessionInput(monochromeSession)
-                            monochromeSession = cleaned
-                            BridgeRuntime.updateConfig(
-                                BridgeRuntime.config.value.copy(monochromeSessionToken = cleaned)
-                            )
-                            Toast.makeText(
-                                context,
-                                if (cleaned.isNotBlank()) "Monochrome session saved" else "Monochrome session cleared",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val cleaned = normalizeMonochromeSessionInput(monochromeSession)
+                                monochromeSession = cleaned
+                                BridgeRuntime.updateConfig(
+                                    BridgeRuntime.config.value.copy(monochromeSessionToken = cleaned)
+                                )
+                                Toast.makeText(
+                                    context,
+                                    if (cleaned.isNotBlank()) "Monochrome session saved" else "Monochrome session cleared",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        ) {
+                            Text("Save Session Token")
                         }
-                    ) {
-                        Text("Save Session Token")
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://monochrome.st")))
+                                }
+                            }
+                        ) {
+                            Text("Open monochrome.st")
+                        }
                     }
                 }
 
@@ -688,6 +705,11 @@ private fun headerIgnoreCase(headers: Map<String, String>?, name: String): Strin
 private fun normalizeMonochromeSessionInput(raw: String): String {
     val trimmed = raw.trim()
     if (trimmed.isBlank()) return ""
+    if (trimmed.startsWith("{")) {
+        val parsed = runCatching { ProtocolJson.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+        val fromJson = (parsed?.get("session") as? JsonPrimitive)?.contentOrNull?.trim()
+        if (!fromJson.isNullOrBlank()) return fromJson
+    }
     if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
         return trimmed.toHttpUrlOrNull()?.queryParameter("s")?.trim().orEmpty()
     }
@@ -1071,11 +1093,20 @@ private fun MonochromeWebLoginDialog(
         val js = """
             (function() {
                 try {
+                    var ps = localStorage.getItem('playback-session') || sessionStorage.getItem('playback-session');
+                    if (ps) {
+                        var parsed = JSON.parse(ps);
+                        if (parsed && typeof parsed.session === 'string' && parsed.session.trim().length > 0) {
+                            return { session: parsed.session.trim() };
+                        }
+                    }
+                } catch (e) {}
+                try {
                     var entries = performance.getEntriesByType('resource') || [];
                     for (var i = entries.length - 1; i >= 0; i--) {
                         var name = entries[i] && entries[i].name;
                         if (name && name.indexOf('conductor.monochrome.st') !== -1 && name.indexOf('s=') !== -1) {
-                            return name;
+                            return { url: name };
                         }
                     }
                 } catch (e) {}
@@ -1084,8 +1115,24 @@ private fun MonochromeWebLoginDialog(
         """.trimIndent()
         view.evaluateJavascript(js) { raw ->
             if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
-            val urlStr = (unwrapJsonElement(raw) as? JsonPrimitive)?.contentOrNull ?: return@evaluateJavascript
-            extractMonochromeSessionFromUrlString(urlStr)?.let(::deliverOnce)
+            val el = unwrapJsonElement(raw) ?: return@evaluateJavascript
+            when (el) {
+                is JsonObject -> {
+                    val session = (el["session"] as? JsonPrimitive)?.contentOrNull?.trim()
+                    if (!session.isNullOrBlank()) {
+                        deliverOnce(session)
+                        return@evaluateJavascript
+                    }
+                    val urlStr = (el["url"] as? JsonPrimitive)?.contentOrNull
+                    if (!urlStr.isNullOrBlank()) {
+                        extractMonochromeSessionFromUrlString(urlStr)?.let(::deliverOnce)
+                    }
+                }
+                is JsonPrimitive -> {
+                    el.contentOrNull?.let { extractMonochromeSessionFromUrlString(it)?.let(::deliverOnce) }
+                }
+                else -> Unit
+            }
         }
     }
 
@@ -1135,7 +1182,6 @@ private fun MonochromeWebLoginDialog(
                 builtInZoomControls = true
                 displayZoomControls = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                userAgentString = QobuzSource.DESKTOP_UA
             }
 
             webChromeClient = object : WebChromeClient() {

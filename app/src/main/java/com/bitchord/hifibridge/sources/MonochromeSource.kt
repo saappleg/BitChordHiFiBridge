@@ -29,7 +29,8 @@ class MonochromeSource(
             val cleanBase = base.trimEnd('/')
             val searchCandidates = listOfNotNull(
                 "$cleanBase/search".toHttpUrlOrNull()?.newBuilder()?.addQueryParameter("q", query)?.build(),
-                "$cleanBase/search/".toHttpUrlOrNull()?.newBuilder()?.addQueryParameter("s", query)?.build()
+                "$cleanBase/search/".toHttpUrlOrNull()?.newBuilder()?.addQueryParameter("s", query)?.build(),
+                "$cleanBase/catalog/search".toHttpUrlOrNull()?.newBuilder()?.addQueryParameter("q", query)?.build()
             )
 
             for (url in searchCandidates) {
@@ -71,6 +72,11 @@ class MonochromeSource(
         val sessionToken = cfg.monochromeSessionToken.trim()
         val encodedId = encodeUriComponent(rawId)
         val tier = TrackMatcher.normalizeQualityTier(opts.quality)
+        val conductorQualityWaterfall = when (tier) {
+            "low" -> listOf("low", "high")
+            "high" -> listOf("high", "lossless")
+            else -> listOf("lossless", "high")
+        }
         val qualityWaterfall = when (tier) {
             "max", "hires" -> listOf("HI_RES_LOSSLESS", "LOSSLESS", "HIGH")
             "lossless" -> listOf("LOSSLESS", "HI_RES_LOSSLESS", "HIGH")
@@ -78,7 +84,7 @@ class MonochromeSource(
         }
 
         if (sessionToken.isNotBlank()) {
-            for (qParam in qualityWaterfall) {
+            for (qParam in conductorQualityWaterfall) {
                 val conductorUrl = "$CONDUCTOR_PLAY_BASE/$encodedId".toHttpUrlOrNull()?.newBuilder()
                     ?.addQueryParameter("q", qParam)
                     ?.addQueryParameter("s", sessionToken)
@@ -183,24 +189,52 @@ class MonochromeSource(
     }
 
     private fun buildAddonStream(directUrl: String, qParam: String, dataObj: JsonObject?): AddonStream {
+        val respFormat = dataObj?.get("format")?.jsonPrimitive?.contentOrNull?.lowercase()
+        val respLossless = dataObj?.get("lossless")?.jsonPrimitive?.booleanOrNull
+        val respBitrate = dataObj?.get("bitrate")?.jsonPrimitive?.intOrNull
+        val respQuality = dataObj?.get("quality")?.jsonPrimitive?.contentOrNull?.uppercase()
+        val qUpper = qParam.uppercase()
+
+        val isFlac = respLossless
+            ?: if (respFormat != null) respFormat == "flac" else (qUpper != "HIGH" && qUpper != "LOW")
         val bd = (dataObj?.get("bitDepth") ?: dataObj?.get("bit_depth"))?.jsonPrimitive?.intOrNull
-            ?: if (qParam == "HI_RES_LOSSLESS") 24 else 16
+            ?: if (qUpper == "HI_RES_LOSSLESS") 24 else 16
         val sr = (dataObj?.get("sampleRate") ?: dataObj?.get("sample_rate"))?.jsonPrimitive?.intOrNull
-            ?: if (qParam == "HI_RES_LOSSLESS") 96000 else 44100
-        val isFlac = qParam != "HIGH"
+            ?: if (qUpper == "HI_RES_LOSSLESS") 96000 else 44100
+
+        val formatName = if (isFlac) "flac" else (respFormat ?: "aac")
+        val containerName = if (isFlac) "flac" else (respFormat ?: "m4a")
+        val streamQual = when {
+            qUpper == "HI_RES_LOSSLESS" && isFlac -> "HI_RES_LOSSLESS"
+            isFlac -> "LOSSLESS"
+            respQuality == "LOW" || qUpper == "LOW" -> "LOW"
+            else -> "HIGH"
+        }
+        val bitrateKbps = if (!isFlac) {
+            respBitrate?.let { if (it > 1000) it / 1000 else it } ?: if (streamQual == "LOW") 128 else 320
+        } else null
+        val qualityLabel = if (isFlac) {
+            "${bd}-bit / ${sr / 1000} kHz"
+        } else {
+            "${bitrateKbps ?: 320} kbps ${formatName.uppercase()}"
+        }
+        val expMs = dataObj?.get("exp")?.jsonPrimitive?.longOrNull?.let { rawExp ->
+            if (rawExp < 10_000_000_000L) rawExp * 1000L else rawExp
+        } ?: (System.currentTimeMillis() + 14 * 60 * 1000L)
 
         return AddonStream(
             url = directUrl,
-            format = if (isFlac) "flac" else "aac",
-            quality = if (isFlac) "${bd}-bit / ${sr / 1000} kHz" else "320 kbps AAC",
-            streamQuality = qParam,
-            codec = if (isFlac) "flac" else "aac",
-            container = if (isFlac) "flac" else "m4a",
+            format = formatName,
+            quality = qualityLabel,
+            streamQuality = streamQual,
+            codec = formatName,
+            container = containerName,
             sampleRate = sr,
             bitDepth = if (isFlac) bd else null,
+            bitrate = bitrateKbps,
             provider = name,
-            audioQuality = qParam,
-            expiresAt = System.currentTimeMillis() + 14 * 60 * 1000L
+            audioQuality = streamQual,
+            expiresAt = expMs
         )
     }
 
@@ -237,7 +271,7 @@ class MonochromeSource(
         val durationSeconds = rawDuration?.let { if (it > 1000.0) it / 1000.0 else it }
         val qualityTag = obj["audioQuality"]?.jsonPrimitive?.contentOrNull.orEmpty().uppercase()
         val isHiRes = qualityTag.contains("HI_RES")
-        val isLossless = isHiRes || qualityTag.contains("LOSSLESS")
+        val isLossless = qualityTag.isBlank() || isHiRes || qualityTag.contains("LOSSLESS")
 
         return AddonTrack(
             id = "monochrome:$rawId",
@@ -261,6 +295,8 @@ class MonochromeSource(
             sourceId = rawId,
             albumId = obj["releaseId"]?.jsonPrimitive?.contentOrNull
                 ?: albumObj?.get("id")?.jsonPrimitive?.contentOrNull,
+            trackNumber = obj["trackNumber"]?.jsonPrimitive?.intOrNull,
+            year = obj["releaseDate"]?.jsonPrimitive?.contentOrNull?.take(4),
             bitDepth = if (isHiRes) 24 else 16,
             sampleRate = if (isHiRes) 96000 else 44100
         )
