@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.HiFiBridge" parent="android:Theme.Material.NoActionBar" />
+</resources>
