@@ -24,21 +24,27 @@ class MonochromeSource(
         if (!isConfigured() || query.isBlank()) return@withContext AddonSearchResponse()
 
         for (base in configProvider().monochromeEndpoints) {
-            val url = "${base.trimEnd('/')}/search/".toHttpUrlOrNull()?.newBuilder()
-                ?.addQueryParameter("s", query)
-                ?.build() ?: continue
+            val cleanBase = base.trimEnd('/')
+            val searchCandidates = listOfNotNull(
+                "$cleanBase/search".toHttpUrlOrNull()?.newBuilder()?.addQueryParameter("q", query)?.build(),
+                "$cleanBase/search/".toHttpUrlOrNull()?.newBuilder()?.addQueryParameter("s", query)?.build()
+            )
 
-            val tracks = runCatching {
-                val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
-                http.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    val root = ProtocolJson.parseToJsonElement(resp.body?.string().orEmpty())
-                    extractItems(root)?.mapNotNull { mapTrack(it.jsonObject) }.orEmpty()
+            for (url in searchCandidates) {
+                val tracks = runCatching {
+                    val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
+                    http.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val root = ProtocolJson.parseToJsonElement(resp.body?.string().orEmpty())
+                        extractItems(root)?.mapNotNull { el ->
+                            (el as? JsonObject)?.let(::mapTrack)
+                        }.orEmpty()
+                    }
+                }.getOrNull()
+
+                if (!tracks.isNullOrEmpty()) {
+                    return@withContext AddonSearchResponse(tracks = tracks.take(limit))
                 }
-            }.getOrNull()
-
-            if (!tracks.isNullOrEmpty()) {
-                return@withContext AddonSearchResponse(tracks = tracks.take(limit))
             }
         }
         AddonSearchResponse()
@@ -61,49 +67,60 @@ class MonochromeSource(
         }
 
         for (base in configProvider().monochromeEndpoints) {
+            val cleanBase = base.trimEnd('/')
             for (qParam in qualityWaterfall) {
-                val url = "${base.trimEnd('/')}/track/".toHttpUrlOrNull()?.newBuilder()
-                    ?.addQueryParameter("id", rawId)
-                    ?.addQueryParameter("quality", qParam)
-                    ?.build() ?: continue
+                val trackUrls = listOfNotNull(
+                    "$cleanBase/track".toHttpUrlOrNull()?.newBuilder()
+                        ?.addQueryParameter("id", rawId)
+                        ?.addQueryParameter("quality", qParam)
+                        ?.build(),
+                    "$cleanBase/track/".toHttpUrlOrNull()?.newBuilder()
+                        ?.addQueryParameter("id", rawId)
+                        ?.addQueryParameter("quality", qParam)
+                        ?.build()
+                )
 
-                val resolved = runCatching {
-                    val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
-                    http.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) return@use null
-                        val root = ProtocolJson.parseToJsonElement(resp.body?.string().orEmpty())
-                        val obj = (root as? JsonObject) ?: (root as? JsonArray)?.firstOrNull()?.jsonObject ?: return@use null
-                        val dataObj = obj["data"] as? JsonObject ?: obj
+                for (url in trackUrls) {
+                    val resolved = runCatching {
+                        val req = Request.Builder().url(url).header("Accept", "application/json").get().build()
+                        http.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return@use null
+                            val root = ProtocolJson.parseToJsonElement(resp.body?.string().orEmpty())
+                            val obj = (root as? JsonObject) ?: (root as? JsonArray)?.firstOrNull()?.jsonObject ?: return@use null
+                            val dataObj = obj["data"] as? JsonObject ?: obj
 
-                        val directUrl = dataObj["OriginalTrackUrl"]?.jsonPrimitive?.contentOrNull
-                            ?: dataObj["url"]?.jsonPrimitive?.contentOrNull
-                            ?: obj["OriginalTrackUrl"]?.jsonPrimitive?.contentOrNull
-                            ?: obj["url"]?.jsonPrimitive?.contentOrNull
-                            ?: return@use null
+                            val directUrl = dataObj["OriginalTrackUrl"]?.jsonPrimitive?.contentOrNull
+                                ?: dataObj["url"]?.jsonPrimitive?.contentOrNull
+                                ?: dataObj["streamUrl"]?.jsonPrimitive?.contentOrNull
+                                ?: obj["OriginalTrackUrl"]?.jsonPrimitive?.contentOrNull
+                                ?: obj["url"]?.jsonPrimitive?.contentOrNull
+                                ?: obj["streamUrl"]?.jsonPrimitive?.contentOrNull
+                                ?: return@use null
 
-                        val bd = dataObj["bitDepth"]?.jsonPrimitive?.intOrNull
-                            ?: if (qParam == "HI_RES_LOSSLESS") 24 else 16
-                        val sr = dataObj["sampleRate"]?.jsonPrimitive?.intOrNull
-                            ?: if (qParam == "HI_RES_LOSSLESS") 96000 else 44100
-                        val isFlac = qParam != "HIGH"
+                            val bd = dataObj["bitDepth"]?.jsonPrimitive?.intOrNull
+                                ?: if (qParam == "HI_RES_LOSSLESS") 24 else 16
+                            val sr = dataObj["sampleRate"]?.jsonPrimitive?.intOrNull
+                                ?: if (qParam == "HI_RES_LOSSLESS") 96000 else 44100
+                            val isFlac = qParam != "HIGH"
 
-                        AddonStream(
-                            url = directUrl,
-                            format = if (isFlac) "flac" else "aac",
-                            quality = if (isFlac) "${bd}-bit / ${sr / 1000} kHz" else "320 kbps AAC",
-                            streamQuality = qParam,
-                            codec = if (isFlac) "flac" else "aac",
-                            container = if (isFlac) "flac" else "m4a",
-                            sampleRate = sr,
-                            bitDepth = if (isFlac) bd else null,
-                            provider = name,
-                            audioQuality = qParam,
-                            expiresAt = System.currentTimeMillis() + 14 * 60 * 1000L
-                        )
-                    }
-                }.getOrNull()
+                            AddonStream(
+                                url = directUrl,
+                                format = if (isFlac) "flac" else "aac",
+                                quality = if (isFlac) "${bd}-bit / ${sr / 1000} kHz" else "320 kbps AAC",
+                                streamQuality = qParam,
+                                codec = if (isFlac) "flac" else "aac",
+                                container = if (isFlac) "flac" else "m4a",
+                                sampleRate = sr,
+                                bitDepth = if (isFlac) bd else null,
+                                provider = name,
+                                audioQuality = qParam,
+                                expiresAt = System.currentTimeMillis() + 14 * 60 * 1000L
+                            )
+                        }
+                    }.getOrNull()
 
-                if (resolved != null) return@withContext resolved
+                    if (resolved != null) return@withContext resolved
+                }
             }
         }
         null
@@ -112,18 +129,31 @@ class MonochromeSource(
     private fun extractItems(root: JsonElement): JsonArray? {
         if (root is JsonArray) return root
         val obj = root as? JsonObject ?: return null
-        return obj["items"]?.jsonArray
-            ?: obj["data"]?.jsonObject?.get("items")?.jsonArray
-            ?: obj["tracks"]?.jsonObject?.get("items")?.jsonArray
+        return (obj["tracks"] as? JsonArray)
+            ?: (obj["items"] as? JsonArray)
+            ?: (obj["topResults"] as? JsonArray)
+            ?: (obj["data"] as? JsonObject)?.get("tracks")?.jsonArrayOrNull()
+            ?: (obj["data"] as? JsonObject)?.get("items")?.jsonArrayOrNull()
+            ?: (obj["tracks"] as? JsonObject)?.get("items")?.jsonArrayOrNull()
     }
 
+    private fun JsonElement?.jsonArrayOrNull(): JsonArray? = this as? JsonArray
+
     private fun mapTrack(obj: JsonObject): AddonTrack? {
-        val rawId = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+        val rawId = obj["trackId"]?.jsonPrimitive?.contentOrNull
+            ?: obj["id"]?.jsonPrimitive?.contentOrNull
+            ?: return null
         val title = obj["title"]?.jsonPrimitive?.contentOrNull ?: "Untitled"
-        val artist = obj["artist"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
-            ?: obj["artists"]?.jsonArray?.firstOrNull()?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+        val artist = (obj["artistNames"] as? JsonArray)
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf(String::isNotBlank) }
+            ?.joinToString(", ")
+            ?.takeIf { it.isNotBlank() }
+            ?: obj["artist"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+            ?: (obj["artists"] as? JsonArray)?.firstOrNull()?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
             ?: "Unknown Artist"
         val albumObj = obj["album"] as? JsonObject
+        val rawDuration = obj["duration"]?.jsonPrimitive?.doubleOrNull
+        val durationSeconds = rawDuration?.let { if (it > 1000.0) it / 1000.0 else it }
         val qualityTag = obj["audioQuality"]?.jsonPrimitive?.contentOrNull.orEmpty().uppercase()
         val isHiRes = qualityTag.contains("HI_RES")
         val isLossless = isHiRes || qualityTag.contains("LOSSLESS")
@@ -132,9 +162,11 @@ class MonochromeSource(
             id = "monochrome:$rawId",
             title = title,
             artist = artist,
-            album = albumObj?.get("title")?.jsonPrimitive?.contentOrNull,
-            duration = obj["duration"]?.jsonPrimitive?.doubleOrNull,
-            artworkURL = obj["cover"]?.jsonPrimitive?.contentOrNull
+            album = albumObj?.get("title")?.jsonPrimitive?.contentOrNull
+                ?: obj["albumTitle"]?.jsonPrimitive?.contentOrNull,
+            duration = durationSeconds,
+            artworkURL = obj["artwork"]?.jsonPrimitive?.contentOrNull
+                ?: obj["cover"]?.jsonPrimitive?.contentOrNull
                 ?: albumObj?.get("cover")?.jsonPrimitive?.contentOrNull,
             format = if (isLossless) "flac" else "aac",
             audioQuality = when {
@@ -145,7 +177,8 @@ class MonochromeSource(
             isrc = TrackMatcher.normalizeIsrc(obj["isrc"]?.jsonPrimitive?.contentOrNull),
             provider = name,
             sourceId = rawId,
-            albumId = albumObj?.get("id")?.jsonPrimitive?.contentOrNull,
+            albumId = obj["releaseId"]?.jsonPrimitive?.contentOrNull
+                ?: albumObj?.get("id")?.jsonPrimitive?.contentOrNull,
             bitDepth = if (isHiRes) 24 else 16,
             sampleRate = if (isHiRes) 96000 else 44100
         )
