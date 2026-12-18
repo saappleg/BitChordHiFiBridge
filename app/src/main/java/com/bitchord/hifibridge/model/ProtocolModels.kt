@@ -31,7 +31,9 @@ data class AddonTrack(
     val trackNumber: Int? = null,
     val year: String? = null,
     val bitDepth: Int? = null,
-    val sampleRate: Int? = null
+    val sampleRate: Int? = null,
+    val version: String? = null,
+    val subtitle: String? = null
 )
 
 @Serializable

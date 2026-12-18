@@ -298,7 +298,11 @@ class MonochromeSource(
             trackNumber = obj["trackNumber"]?.jsonPrimitive?.intOrNull,
             year = obj["releaseDate"]?.jsonPrimitive?.contentOrNull?.take(4),
             bitDepth = if (isHiRes) 24 else 16,
-            sampleRate = if (isHiRes) 96000 else 44100
+            sampleRate = if (isHiRes) 96000 else 44100,
+            version = obj["version"]?.jsonPrimitive?.contentOrNull
+                ?: obj["versionTitle"]?.jsonPrimitive?.contentOrNull
+                ?: obj["version_title"]?.jsonPrimitive?.contentOrNull,
+            subtitle = obj["subtitle"]?.jsonPrimitive?.contentOrNull
         )
     }
 

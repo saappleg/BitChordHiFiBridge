@@ -11,7 +11,7 @@ An on-device Android loopback addon server (`http://127.0.0.1:8765`) built for *
   - **Encrypted Storage:** Secrets are encrypted at rest with Android Keystore (`AES-256-GCM`).
 - **True Hi-Res FLAC Probing:** Streams Qobuz up to **24-bit / 192 kHz FLAC** (format waterfall `27 -> 7 -> 6 -> 5`) and probes the FLAC `STREAMINFO` header (`Range: bytes=0-65535`) to report accurate sample rate and bit depth.
 - **Monochrome & Hi-Fi API Failover:** Add one or more base URLs (one per line); endpoints are queried in priority order with automatic failover.
-- **ISRC-First Matching & Quality Ranking:** Matches by ISRC first, falls back to normalized title/artist scoring with a ±5s duration gate, deduplicates across sources by keeping the highest fidelity track, and falls back cross-source if a stream fails.
+- **ISRC-First, Version-Aware Matching:** Exact normalized ISRC matches take priority; fallback matching scores normalized title, primary artist, version qualifiers, and duration. Hi-Res, Lossless, and High quality ranks break ties only after match accuracy, and duration outliers over 30 seconds are skipped when a closer match exists.
 - **BitChord Addon Protocol:** Runs in an Android `ForegroundService` (`specialUse`) with live request logs and a built-in self-test.
 
 ## Addon Endpoints
@@ -23,7 +23,7 @@ Modes: `quality` (default), `speed`, `auto`
 | --- | --- |
 | `/{mode}/manifest.json` | Unified Qobuz + Monochrome BitChord manifest |
 | `/{source}/{mode}/manifest.json` | Single-source manifest (`qobuz` or `monochrome`) |
-| `/{mode}/search?q=...` | Multi-source search merged and ranked by quality/relevance |
+| `/{mode}/search?q=...` | Multi-source search merged and ranked by match accuracy, then audio quality |
 | `/{mode}/stream/{source}:{id}` | Resolves playable stream URL with cross-source fallback |
 | `/{mode}/resolve-isrc?isrc=...` | Resolves an ISRC to the highest-quality track ID |
 | `/{mode}/resolve?title=...&artist=...` | Resolves track metadata (with optional `isrc` and `durationMs`) |

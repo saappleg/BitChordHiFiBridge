@@ -27,8 +27,8 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Build Release APK
-        run: gradle assembleRelease --stacktrace
+      - name: Run Unit Tests and Build Release APK
+        run: gradle test assembleRelease --stacktrace
 
       - name: Decode Keystore and Sign APK
         env:

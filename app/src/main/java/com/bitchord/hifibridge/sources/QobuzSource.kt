@@ -610,7 +610,9 @@ class QobuzSource(
             trackNumber = obj["track_number"]?.jsonPrimitive?.intOrNull,
             year = album?.get("release_date_original")?.jsonPrimitive?.contentOrNull?.take(4),
             bitDepth = bitDepth,
-            sampleRate = sampleRate
+            sampleRate = sampleRate,
+            version = obj["version"]?.jsonPrimitive?.contentOrNull,
+            subtitle = obj["subtitle"]?.jsonPrimitive?.contentOrNull
         )
     }
 
